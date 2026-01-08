@@ -1,0 +1,200 @@
+<?php
+
+use Drupal\Core\Entity\EntityInterface;
+use Drupal\Core\Entity\ContentEntityInterface;
+use Drupal\field\FieldStorageConfigInterface;
+use Drupal\field\FieldConfigInterface; // [CAMBIO] Necesario para el nuevo hook
+
+/**
+ * Implements hook_entity_presave().
+ * Se mantiene igual: Genera el serial al guardar si no existe.
+ */
+function serial_inah_entity_presave(EntityInterface $entity) {
+  if (!$entity instanceof ContentEntityInterface) {
+    return;
+  }
+
+  foreach ($entity->getFieldDefinitions() as $field_name => $definition) {
+    if ($definition->getType() === 'serial_inah') {
+      $current_val = $entity->get($field_name)->value;
+      if ($entity->get($field_name)->isEmpty() || $current_val == 0) {
+        $storage_definition = $definition->getFieldStorageDefinition();
+        $settings = $storage_definition->getSettings();
+        $start_value = isset($settings['starting_value']) ? (int) $settings['starting_value'] : 1;
+
+        $bundle = $entity->bundle();
+        $state_key = 'serial_inah.' . $bundle . '.' . $field_name . '.last_id';
+
+        $last_value = \Drupal::state()->get($state_key);
+        $next_value = 0;
+
+        if ($last_value === NULL) {
+           $next_value = $start_value;
+        } else {
+           $next_value = $last_value + 1;
+           if ($next_value < $start_value) {
+             $next_value = $start_value;
+           }
+        }
+
+        $entity->set($field_name, $next_value);
+        \Drupal::state()->set($state_key, $next_value);
+      }
+    }
+  }
+}
+
+/**
+ * [CAMBIO] Implements hook_field_config_insert().
+ * Este hook se dispara cuando la INSTANCIA del campo se conecta al tipo de contenido.
+ * Es el momento perfecto para correr el backfill inicial.
+ */
+function serial_inah_field_config_insert(FieldConfigInterface $field_config) {
+  $field_storage = $field_config->getFieldStorageDefinition();
+  
+  if ($field_storage->getType() !== 'serial_inah') {
+    return;
+  }
+
+  // Si el usuario seleccionó "Yes" en Backfill
+  if ($field_storage->getSetting('backfill')) {
+    // Pasamos explícitamente el bundle actual para evitar el error de "no asociado".
+    serial_inah_start_batch($field_storage, $field_config->getTargetBundle());
+  }
+}
+
+/**
+ * Implements hook_field_storage_config_update().
+ * Se ejecuta si editas la configuración del campo existente posteriormente.
+ */
+function serial_inah_field_storage_config_update(FieldStorageConfigInterface $field_storage) {
+  if ($field_storage->getType() !== 'serial_inah') {
+    return;
+  }
+  // Si se actualiza la config y tiene backfill, corremos para TODOS los bundles.
+  if ($field_storage->getSetting('backfill')) {
+    serial_inah_start_batch($field_storage);
+  }
+}
+
+/**
+ * [CAMBIO] Helper para iniciar el Batch API.
+ * Ahora acepta un argumento opcional $specific_bundle.
+ */
+function serial_inah_start_batch(FieldStorageConfigInterface $field_storage, $specific_bundle = NULL) {
+  $field_name = $field_storage->getName();
+  $entity_type_id = $field_storage->getTargetEntityTypeId(); 
+  $starting_value = $field_storage->getSetting('starting_value') ?: 1;
+
+  $bundles_to_process = [];
+
+  if ($specific_bundle) {
+    // CASO 1: Creación inicial. Sabemos exactamente cuál es el bundle.
+    $bundles_to_process[] = $specific_bundle;
+  } else {
+    // CASO 2: Actualización global. Buscamos todos los bundles asociados.
+    $map = \Drupal::service('entity_field.manager')->getFieldMap();
+    if (isset($map[$entity_type_id][$field_name]['bundles'])) {
+      $bundles_to_process = $map[$entity_type_id][$field_name]['bundles'];
+    }
+  }
+
+  if (empty($bundles_to_process)) {
+    // Si aún así está vacío, entonces sí mostramos el warning.
+    \Drupal::messenger()->addWarning("Se intentó la actualización masiva, pero no se encontraron tipos de contenido asociados.");
+    return;
+  }
+
+  // Definimos las operaciones del Batch
+  $operations = [];
+  foreach ($bundles_to_process as $bundle) {
+    $operations[] = [
+      'serial_inah_backfill_process',
+      [$entity_type_id, $bundle, $field_name, $starting_value]
+    ];
+  }
+
+  $batch = [
+    'title' => t('Generando Seriales Históricos (INAH)...'),
+    'operations' => $operations,
+    'finished' => 'serial_inah_backfill_finished',
+  ];
+
+  batch_set($batch);
+}
+
+/**
+ * Batch Operation: Procesa los nodos de un bundle específico.
+ */
+function serial_inah_backfill_process($entity_type_id, $bundle, $field_name, $starting_value, &$context) {
+  $storage = \Drupal::entityTypeManager()->getStorage($entity_type_id);
+
+  if (!isset($context['sandbox']['progress'])) {
+    $context['sandbox']['progress'] = 0;
+    // Iniciamos el contador en start - 1
+    $context['sandbox']['current_serial'] = $starting_value - 1;
+    
+    $query = $storage->getQuery()
+      ->condition('type', $bundle)
+      ->sort('created', 'ASC')
+      ->sort($storage->getEntityType()->getKey('id'), 'ASC')
+      ->accessCheck(FALSE);
+    $context['sandbox']['nids'] = $query->execute();
+    $context['sandbox']['max'] = count($context['sandbox']['nids']);
+    $context['sandbox']['nids'] = array_values($context['sandbox']['nids']);
+  }
+
+  $limit = 20;
+  $nids_batch = array_slice($context['sandbox']['nids'], $context['sandbox']['progress'], $limit);
+
+  if (!empty($nids_batch)) {
+    $entities = $storage->loadMultiple($nids_batch);
+    foreach ($entities as $entity) {
+      $context['sandbox']['current_serial']++;
+      $serial = $context['sandbox']['current_serial'];
+      
+      // Forzamos actualización
+      $entity->set($field_name, $serial);
+      $entity->save();
+    }
+  }
+
+  $context['sandbox']['progress'] += count($nids_batch);
+
+  $context['message'] = t('Procesando @bundle: @current de @max', [
+    '@bundle' => $bundle,
+    '@current' => $context['sandbox']['progress'],
+    '@max' => $context['sandbox']['max'],
+  ]);
+
+  if ($context['sandbox']['progress'] != $context['sandbox']['max']) {
+    $context['finished'] = $context['sandbox']['progress'] / $context['sandbox']['max'];
+  }
+  else {
+    $context['finished'] = 1;
+    
+    // Guardamos estado final
+    $state_key = 'serial_inah.' . $bundle . '.' . $field_name . '.last_id';
+    \Drupal::state()->set($state_key, $context['sandbox']['current_serial']);
+    
+    $context['results'][] = t('Finalizado bundle @bundle. Último serial asignado: @last', [
+      '@bundle' => $bundle, 
+      '@last' => $context['sandbox']['current_serial']
+    ]);
+  }
+}
+
+/**
+ * Batch Finished Callback.
+ */
+function serial_inah_backfill_finished($success, $results, $operations) {
+  if ($success) {
+    \Drupal::messenger()->addMessage(t('Actualización de seriales completada.'));
+    foreach ($results as $result) {
+      \Drupal::messenger()->addMessage($result);
+    }
+  }
+  else {
+    \Drupal::messenger()->addError(t('Ocurrió un error durante la actualización.'));
+  }
+}

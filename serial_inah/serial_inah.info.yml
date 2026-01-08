@@ -1,0 +1,7 @@
+name: 'INAH Serial Generator'
+type: module
+description: 'Proporciona un tipo de campo de autoincremento configurable y ligero usando State API.'
+core_version_requirement: ^9 || ^10 || ^11
+package: INAH Custom
+dependencies:
+  - drupal:field
